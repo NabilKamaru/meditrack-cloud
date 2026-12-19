@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: meditrack-app
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: MEDITRACK_DATA_DIR
+        value: /tmp/meditrack_data
+      - key: MEDITRACK_WEB_DIST_DIR
+        value: /app/web_dist
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: MEDITRACK_JWT_SECRET
+        generateValue: true

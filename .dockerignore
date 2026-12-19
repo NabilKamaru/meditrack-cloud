@@ -1,0 +1,20 @@
+# Exclude heavy local build/desktop/mobile artifacts from Docker context
+release/
+desktop/
+scripts/
+*.exe
+*.apk
+*.zip
+*.log
+backend/__pycache__/
+backend/.pytest_cache/
+backend/venv/
+backend/.venv/
+backend/weights/*.pt
+backend/static/frames/*
+backend/static/videos/*
+backend/meditrack.db*
+mobile/node_modules/
+mobile/android/
+mobile/ios/
+mobile/.expo/
