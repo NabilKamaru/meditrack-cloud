@@ -79,6 +79,7 @@ from app.services.timeliness import (
 )
 from app.services.yolo_verifier import (
     analyze_live_frame,
+    assemble_session_video_now,
     await_session_video,
     clear_live_session,
     get_live_session,
@@ -558,7 +559,7 @@ async def _run_send_video_to_doctor(
     VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 
     video_url: str | None = None
-    if raw_video:
+    if raw_video and len(raw_video) > 0:
         ext = Path(filename or "intake.webm").suffix.lower() or ".webm"
         if ext not in {".webm", ".mp4", ".mov", ".m4v"}:
             ext = ".webm"
@@ -569,6 +570,11 @@ async def _run_send_video_to_doctor(
     if video_url is None and live_sess and live_sess.assembled_video_filename:
         if (VIDEOS_DIR / live_sess.assembled_video_filename).exists():
             video_url = f"/static/videos/{live_sess.assembled_video_filename}"
+
+    if video_url is None and session_id and live_sess:
+        assembled = await run_in_threadpool(assemble_session_video_now, session_id, VIDEOS_DIR)
+        if assembled and (VIDEOS_DIR / assembled).exists():
+            video_url = f"/static/videos/{assembled}"
 
     if video_url is None:
         raise HTTPException(

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
+import subprocess
 import tempfile
 import time
 import uuid
@@ -174,6 +176,38 @@ def await_session_video(session_id: str, timeout: float = 15.0) -> str | None:
     return sess.assembled_video_filename
 
 
+def assemble_session_video_now(session_id: str, videos_dir: Path) -> str | None:
+    """Wait for background encode or synchronously encode session frames/best_frame as browser-safe MP4."""
+    sess = _live_sessions.get(session_id)
+    if not sess:
+        return None
+    fut = sess.video_encode_future
+    if fut is not None:
+        try:
+            res_name = fut.result(timeout=15.0)
+            if isinstance(res_name, str) and res_name and (videos_dir / res_name).exists():
+                sess.assembled_video_filename = res_name
+                return res_name
+        except Exception:
+            pass
+    if sess.assembled_video_filename and (videos_dir / sess.assembled_video_filename).exists():
+        return sess.assembled_video_filename
+
+    src_frames = sess.frames if sess.frames else ([sess.best_frame] if sess.best_frame is not None else [])
+    if not src_frames:
+        return None
+    stem = (
+        Path(sess.assembled_video_filename).stem
+        if sess.assembled_video_filename
+        else f"live_{uuid.uuid4().hex[:12]}"
+    )
+    out_path = _encode_frames_browser_safe(src_frames, videos_dir, stem)
+    if out_path and out_path.exists() and out_path.stat().st_size > 0:
+        sess.assembled_video_filename = out_path.name
+        return out_path.name
+    return None
+
+
 def clear_live_session(session_id: str) -> None:
     _live_sessions.pop(session_id, None)
 
@@ -320,8 +354,8 @@ def _analyze_single_frame(
             det_kw["imgsz"] = 480
         det_fut = _infer_pool.submit(lambda: det_model(infer_frame, **det_kw)[0])
     if pill_model is not None:
-        pill_conf = 0.28 if _pill_is_unified else 0.48
-        pill_fut = _infer_pool.submit(lambda: pill_model(infer_frame, verbose=False, conf=pill_conf, imgsz=416)[0])
+        pill_conf = 0.28 if _pill_is_unified else 0.38
+        pill_fut = _infer_pool.submit(lambda: pill_model(infer_frame, verbose=False, conf=pill_conf, imgsz=384)[0])
 
     pose_res = pose_fut.result() if pose_fut is not None else None
     det_res = det_fut.result() if det_fut is not None else None
@@ -530,14 +564,14 @@ def _analyze_single_frame(
                     frame_object_score = max(frame_vessel_score, frame_medicine_score)
                     continue
 
-                if conf < 0.48:
+                if conf < 0.38:
                     continue
                 bw_box = max(0, x2 - x1)
                 bh_box = max(0, y2 - y1)
-                if min(bw_box, bh_box) < 10:
+                if min(bw_box, bh_box) < 8:
                     continue
                 box_area = bw_box * bh_box
-                if box_area > 0.18 * frame_area:
+                if box_area > 0.35 * frame_area:
                     continue
                 cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
                 scale_denom = max(shoulder_width, 20.0)
@@ -548,7 +582,7 @@ def _analyze_single_frame(
                     if on_nose or on_eye:
                         continue
                 any_pill_visible = True
-                if conf < 0.60:
+                if conf < 0.45:
                     continue
                 detected_names.add("pill")
                 frame_medicine_detected = True
@@ -641,13 +675,50 @@ def _draw_frame_annotations(
     return annotated
 
 
+def _encode_with_ffmpeg(frames: list[np.ndarray], out_path: Path, w: int, h: int, fps: float) -> bool:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not frames:
+        return False
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-loglevel", "error",
+        "-f", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-s", f"{w}x{h}",
+        "-r", f"{fps:.2f}",
+        "-i", "-",
+        "-an",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(out_path),
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+        for fr in frames:
+            if fr.shape[1] != w or fr.shape[0] != h:
+                fr = cv2.resize(fr, (w, h))
+            if fr.dtype != np.uint8:
+                fr = np.clip(fr, 0, 255).astype(np.uint8)
+            proc.stdin.write(np.ascontiguousarray(fr).tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        return proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        return False
+
+
 def _encode_frames_browser_safe(
     frames: list[np.ndarray],
     out_dir: Path,
     stem: str,
     fps: float = 4.0,
 ) -> Path | None:
-    """Encode BGR frames to a browser-playable H.264 MP4 (or WebM fallback)."""
+    """Encode BGR frames to a browser-playable H.264 MP4 (ffmpeg first, OpenCV fourcc fallback)."""
     if not frames:
         return None
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -659,6 +730,13 @@ def _encode_frames_browser_safe(
     w = max(2, w - (w % 2))
     h = max(2, h - (h % 2))
 
+    # 1. Prefer ffmpeg libx264 (guaranteed browser & Android ExoPlayer playback on Linux/Docker & Windows)
+    ff_out = out_dir / f"{stem}.mp4"
+    if _encode_with_ffmpeg(frames, ff_out, w, h, fps):
+        return ff_out
+    ff_out.unlink(missing_ok=True)
+
+    # 2. Fallback to OpenCV VideoWriter with explicit fourcc
     candidates: list[tuple[str, int, str]] = [
         (".mp4", cv2.CAP_MSMF, "H264"),
         (".mp4", cv2.CAP_ANY, "avc1"),
@@ -667,7 +745,12 @@ def _encode_frames_browser_safe(
     ]
     for ext, api_pref, codec in candidates:
         out_path = out_dir / f"{stem}{ext}"
-        writer = cv2.VideoWriter(str(out_path), api_pref, fps, (w, h))
+        fourcc = cv2.VideoWriter_fourcc(*codec)
+        writer = (
+            cv2.VideoWriter(str(out_path), api_pref, fourcc, fps, (w, h))
+            if api_pref != cv2.CAP_ANY
+            else cv2.VideoWriter(str(out_path), fourcc, fps, (w, h))
+        )
         if not writer.isOpened():
             writer.release()
             continue
@@ -817,8 +900,18 @@ def transcode_fmp4_to_h264(video_path: Path) -> bool:
     h = max(2, h - (h % 2))
 
     tmp_path = video_path.with_name(f".h264_tmp_{uuid.uuid4().hex[:8]}.mp4")
+    if _encode_with_ffmpeg(frames, tmp_path, w, h, fps):
+        tmp_path.replace(video_path)
+        return True
+    tmp_path.unlink(missing_ok=True)
+
     for api_pref, codec in [(cv2.CAP_MSMF, "H264"), (cv2.CAP_ANY, "avc1")]:
-        writer = cv2.VideoWriter(str(tmp_path), api_pref, fps, (w, h))
+        fourcc = cv2.VideoWriter_fourcc(*codec)
+        writer = (
+            cv2.VideoWriter(str(tmp_path), api_pref, fourcc, fps, (w, h))
+            if api_pref != cv2.CAP_ANY
+            else cv2.VideoWriter(str(tmp_path), fourcc, fps, (w, h))
+        )
         if not writer.isOpened():
             writer.release()
             continue
